@@ -7,12 +7,14 @@
 //   per-row minimum signed sum, per-row fewest distinct byte pairs, per-row
 //   brute force scored by a short zlib run with the 32 KiB written before it),
 //   screen every candidate with zlib level 6, then re-encode the two best
-//   candidates with zlib level 9 (memLevel 8 and 9, default and filtered
-//   strategies) and keep the smallest. Everything is a fixed amount of work
-//   per image: no clock, no randomness, no environment input, so two runs
-//   write identical bytes. Only Node built-ins are used.
+//   candidates four ways — zlib level 9 (memLevel 8 and 9) and segmented
+//   level 9 (a Z_SYNC_FLUSH every 256 KiB, default and filtered strategies,
+//   so each chunk gets a Huffman table fitted to its own region) — and keep
+//   the smallest. Everything is a fixed amount of work per image: no clock,
+//   no randomness, no environment input, so two runs write identical bytes.
+//   Only Node built-ins are used.
 
-import { inflateSync, deflateSync, constants } from 'node:zlib';
+import { inflateSync, deflateSync, createDeflate, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -483,10 +485,42 @@ function filtered(samples, width, height, bpp, choice) {
 
 // ------------------------------------------------------------------ screening
 const SCREEN = { level: 6, memLevel: 8 };
-const FINAL_VARIANTS = [
+
+// Segmented deflate: one zlib stream, but a Z_SYNC_FLUSH every SEG_CHUNK
+// bytes, so each chunk gets a fresh Huffman table fitted to its own local
+// statistics (screenshots change character across regions: flat areas, text,
+// photo patches). A fixed chunk size keeps the flush points — and therefore
+// the bytes — identical on every run. Driven through the streaming API and
+// awaited; the bytes depend only on the input, the options and the flush
+// points, never on scheduling.
+const SEG_CHUNK = 262144;
+
+function deflateSegmented(raw, strategy) {
+  return new Promise((resolve, reject) => {
+    const d = createDeflate({ level: 9, memLevel: 8, strategy });
+    const out = [];
+    d.on('data', (c) => out.push(c));
+    d.on('error', reject);
+    d.on('end', () => resolve(Buffer.concat(out)));
+    let pos = 0;
+    const step = () => {
+      if (pos >= raw.length) {
+        d.end();
+        return;
+      }
+      const end = Math.min(raw.length, pos + SEG_CHUNK);
+      d.write(raw.subarray(pos, end));
+      pos = end;
+      if (pos < raw.length) d.flush(constants.Z_SYNC_FLUSH, step);
+      else d.end();
+    };
+    step();
+  });
+}
+
+const FINAL_SINGLE = [
   { level: 9, memLevel: 9 },
   { level: 9, memLevel: 8 },
-  { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
 ];
 
 function chunkExtra(form) {
@@ -531,9 +565,10 @@ function formsOf(rgba) {
 }
 
 // Compress one image: screen every form x filter choice at zlib level 6,
-// keep the two smallest, re-encode those at level 9 (three variants) and
-// keep the smallest stream. Returns the finished PNG bytes.
-function squeeze(rgba, width, height) {
+// keep the two smallest, re-encode those four ways (zlib level 9 at memLevel
+// 9 and 8, and segmented level 9 with the default and the filtered strategy)
+// and keep the smallest stream. Returns the finished PNG bytes.
+async function squeeze(rgba, width, height) {
   const forms = formsOf(rgba);
   let first = null;
   let second = null;
@@ -555,9 +590,15 @@ function squeeze(rgba, width, height) {
   for (const cand of [first, second]) {
     if (cand === null) continue;
     const extra = chunkExtra(cand.form);
-    for (const opt of FINAL_VARIANTS) {
+    for (const opt of FINAL_SINGLE) {
       const z = deflateSync(cand.data, opt);
       if (best === null || z.length + extra < best.bytes) {
+        best = { form: cand.form, zlib: z, bytes: z.length + extra };
+      }
+    }
+    for (const strategy of [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED]) {
+      const z = await deflateSegmented(cand.data, strategy);
+      if (z.length + extra < best.bytes) {
         best = { form: cand.form, zlib: z, bytes: z.length + extra };
       }
     }
@@ -573,7 +614,7 @@ function squeeze(rgba, width, height) {
 // ---------------------------------------------------------------------- main
 for (const id of readdirSync(IN_DIR).sort()) {
   const { rgba, width, height } = decodeInput(new Uint8Array(readFileSync(join(IN_DIR, id, 'image.png'))));
-  const png = squeeze(rgba, width, height);
+  const png = await squeeze(rgba, width, height);
   mkdirSync(join(OUT_DIR, id), { recursive: true });
   writeFileSync(join(OUT_DIR, id, 'image.png'), png);
 }
